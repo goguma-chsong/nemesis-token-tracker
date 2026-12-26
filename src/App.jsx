@@ -1,6 +1,8 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import './App.css';
 import { playClick, playDraw, playReveal, playAlarm, playPneumatic, setMuted } from './audio';
+
+const pickRandom = (items) => items[Math.floor(Math.random() * items.length)];
 
 // Detailed descriptions and properties for each intruder type with bilingual support
 const INTRUDER_TYPES = [
@@ -161,8 +163,15 @@ const TRANSLATIONS = {
     rulesSection3: "3. Encounter Spawn rules",
     rulesSection3Text: "When you trigger an encounter and draw a token, players compare the intruder threat with their current Hand size:",
     rulesEncounter1: "If the drawn intruder's value is greater than the player's current hand size, the intruder performs a Surprise Attack.",
-    rulesEncounter2: "If the intruder spawned, remove its token from the bag (keep it out).",
-    rulesEncounter3: "If you draw a Blank token, place a Noise marker in all corridors connected to the room. Return the Blank token to the bag."
+    rulesEncounter2: "If the intruder spawned, place its token on the board (keep it out of the bag). You can return it to the bag if it hides in a Technical Corridor, or return it to supply if killed.",
+    rulesEncounter3: "If you draw a Blank token, place a Noise marker in all corridors connected to the room and return the Blank token to the bag. If it was the LAST token in the bag, also add 1 Adult token from supply to the bag.",
+    boardTitle: "ACTIVE ON BOARD",
+    boardDesc: "TRACK SPAWNED INTRUDERS (RETREAT TO BAG OR KILL TO SUPPLY)",
+    boardEmpty: "No spawned intruders currently tracked on the board.",
+    boardRetreat: "Technical Corridor → Bag",
+    boardKill: "Killed / Infest → Supply",
+    returnBlank: "RETURN BLANK TO BAG",
+    returnBlankLast: "LAST TOKEN: Add 1 Adult & Return Blank"
   },
   ko: {
     title: "시스템 인터페이스",
@@ -213,8 +222,15 @@ const TRANSLATIONS = {
     rulesSection3: "3. 인트루더 조우 규칙 (Encounter)",
     rulesSection3Text: "소음 주사위 등으로 인트루더 조우가 활성화되어 토큰을 뽑는 경우, 위협치와 손패 장수를 비교합니다.",
     rulesEncounter1: "뽑힌 인트루더의 고유 수치(전투력/기습 수치)가 해당 플레이어의 현재 손패 장수보다 크면, 인트루더가 즉시 습격(Surprise Attack)을 가합니다.",
-    rulesEncounter2: "인트루더가 보드판에 출현하는 경우 해당 토큰은 주머니에 넣지 않고 주머니 밖(제거)에 둡니다.",
-    rulesEncounter3: "공허(Blank) 토큰을 뽑은 경우 해당 방과 연결된 모든 통로에 소음 마커를 1개씩 추가하고 공허 토큰은 주머니에 되돌려놓습니다."
+    rulesEncounter2: "인트루더가 보드판에 출현하는 경우 해당 토큰은 주머니 밖(보드판 활성 목록)에 둡니다. 이후 정비통로로 들어가면 주머니로 복귀시키고, 처치되거나 기생하면 공급처로 반환합니다.",
+    rulesEncounter3: "공허(Blank) 토큰을 뽑은 경우 해당 방과 연결된 모든 통로에 소음 마커를 1개씩 추가하고 공허 토큰은 주머니에 되돌려놓습니다. 만약 주머니의 마지막 토큰이었다면 성체 토큰 1개도 주머니에 추가합니다.",
+    boardTitle: "보드판 활성 인트루더",
+    boardDesc: "소환된 인트루더 추적 (정비통로 도주 시 주머니 복귀 / 처치 시 공급처 반환)",
+    boardEmpty: "현재 보드판에 추적 중인 인트루더가 없습니다.",
+    boardRetreat: "정비통로 → 주머니 복귀",
+    boardKill: "처치/기생 → 공급처 반환",
+    returnBlank: "공허 토큰 주머니로 회수",
+    returnBlankLast: "마지막 토큰: 성체 +1 추가 & 공허 회수"
   }
 };
 
@@ -292,9 +308,19 @@ export default function App() {
   const [shipTime, setShipTime] = useState('12:00:00');
 
   const logContainerRef = useRef(null);
+  const drawTimeoutRef = useRef(null);
 
   // Translate utility
   const t = (key) => TRANSLATIONS[language]?.[key] || key;
+
+  // Cleanup draw timeout on unmount
+  useEffect(() => {
+    return () => {
+      if (drawTimeoutRef.current) {
+        clearTimeout(drawTimeoutRef.current);
+      }
+    };
+  }, []);
 
   // Helper to fetch translated name by token ID
   const getTokenKoName = (typeId) => INTRUDER_TYPES.find(t => t.id === typeId)?.name.ko || typeId;
@@ -320,9 +346,18 @@ export default function App() {
 
   // Derived properties from tokens state
   const totalTokens = tokens.filter(t => t.status === 'BAG').length;
+  const boardTokens = tokens.filter(t => t.status === 'BOARD');
 
   const getBagCount = (typeId) => {
     return tokens.filter(t => t.type === typeId && t.status === 'BAG').length;
+  };
+
+  const getBoardCount = (typeId) => {
+    return tokens.filter(t => t.type === typeId && t.status === 'BOARD').length;
+  };
+
+  const getPoolCount = (typeId) => {
+    return tokens.filter(t => t.type === typeId && t.status === 'POOL').length;
   };
 
   const getProbability = (id) => {
@@ -344,23 +379,28 @@ export default function App() {
   };
 
   // Push state to undo stack before editing
-  const saveStateForUndo = (currentTokens, currentHistory) => {
+  const saveStateForUndo = (currentTokens, currentHistory, currentDrawnToken = drawnToken, currentDrawMode = drawMode) => {
     setUndoStack(prev => [
       ...prev,
       {
         tokens: currentTokens.map(t => ({ ...t })),
-        history: [...currentHistory]
+        history: [...currentHistory],
+        drawnToken: currentDrawnToken ? { ...currentDrawnToken } : null,
+        drawMode: currentDrawMode
       }
     ]);
   };
 
   const handleUndo = () => {
-    if (undoStack.length === 0) return;
+    if (undoStack.length === 0 || isDrawing) return;
     const previous = undoStack[undoStack.length - 1];
     setTokens(previous.tokens);
     setHistory(previous.history);
+    setDrawnToken(previous.drawnToken || null);
+    if (previous.drawMode) {
+      setDrawMode(previous.drawMode);
+    }
     setUndoStack(prev => prev.slice(0, prev.length - 1));
-    setDrawnToken(null);
     playClick();
   };
 
@@ -420,6 +460,7 @@ export default function App() {
   };
 
   const handleDrawToken = (mode = 'STANDARD') => {
+    if (isDrawing) return;
     if (totalTokens === 0) {
       alert(t('confirmEmpty'));
       return;
@@ -430,12 +471,17 @@ export default function App() {
     setDrawMode(mode);
     playDraw();
 
-    // Store state for undo
-    saveStateForUndo(tokens, history);
+    // Store pre-draw state for undo (with drawnToken: null)
+    saveStateForUndo(tokens, history, null, mode);
 
-    setTimeout(() => {
+    drawTimeoutRef.current = setTimeout(() => {
+      drawTimeoutRef.current = null;
       // Filter tokens currently in the bag
       const bagTokens = tokens.filter(t => t.status === 'BAG');
+      if (bagTokens.length === 0) {
+        setIsDrawing(false);
+        return;
+      }
       
       const randomIndex = Math.floor(Math.random() * bagTokens.length);
       const selectedToken = bagTokens[randomIndex];
@@ -535,39 +581,145 @@ export default function App() {
     playClick();
   };
 
-  // Evolution Rules
-  const handleEvolveLarva = () => {
+  // Encounter resolution when Blank was the last remaining token in the bag
+  const handleBlankLastEncounter = () => {
+    if (!drawnToken) return;
+
     const poolAdults = tokens.filter(t => t.type === 'adult' && t.status === 'POOL');
-    if (poolAdults.length === 0) {
-      alert(language === 'ko'
-        ? `경고: 성체 토큰이 모두 소진되어 더 이상 추가할 수 없습니다. (피규어가 보드판에서 철수했을 가능성이 있습니다.)`
-        : `WARNING: Adult token count cannot exceed the component limit.`
-      );
-      setDrawnToken(null);
-      return;
-    }
+    const hasRoomForAdult = poolAdults.length > 0;
 
     saveStateForUndo(tokens, history);
-    
-    // Pick random Adult from pool
-    const randomAdult = poolAdults[Math.floor(Math.random() * poolAdults.length)];
+
+    let randomAdult = null;
+    if (hasRoomForAdult) {
+      randomAdult = poolAdults[Math.floor(Math.random() * poolAdults.length)];
+    }
 
     setTokens(prev => prev.map(t => {
-      if (t.id === drawnToken.id) return { ...t, status: 'POOL' }; // Larva goes to pool
-      if (t.id === randomAdult.id) return { ...t, status: 'BAG' };  // Adult goes to bag
+      if (t.id === drawnToken.id) return { ...t, status: 'BAG' };
+      if (randomAdult && t.id === randomAdult.id) return { ...t, status: 'BAG' };
       return t;
     }));
 
     const timestamp = new Date().toLocaleTimeString();
     const isKorean = language === 'ko';
-    
+
+    if (!hasRoomForAdult) {
+      alert(isKorean
+        ? `경고: 공급처에 남은 성체 토큰이 없어 추가하지 않고 공허 토큰만 주머니로 회수합니다.`
+        : `WARNING: No Adult tokens left in supply. Blank returned without adding an Adult.`
+      );
+    }
+
+    setHistory(prev => [
+      ...prev,
+      {
+        time: timestamp,
+        text: isKorean
+          ? `조우(마지막 공허): 통로 소음 추가 및 공허 회수${hasRoomForAdult ? `, 성체 토큰(기습치: ${randomAdult.value}) +1 추가` : ' (성체 공급처 고갈로 추가 생략)'}.`
+          : `ENCOUNTER (LAST BLANK): Noise placed & Blank returned${hasRoomForAdult ? `, added 1 ADULT (${randomAdult.value}) to bag` : ' (no Adult available in supply)'}.`,
+        type: 'evolve'
+      }
+    ]);
+    setDrawnToken(null);
+    playPneumatic();
+  };
+
+  // Board intruder resolution: Technical Corridor retreat (BOARD -> BAG)
+  const handleBoardRetreatToBag = (tokenId) => {
+    if (isDrawing) return;
+    const target = tokens.find(t => t.id === tokenId && t.status === 'BOARD');
+    if (!target) return;
+
+    saveStateForUndo(tokens, history);
+
+    setTokens(prev => prev.map(t =>
+      t.id === tokenId ? { ...t, status: 'BAG' } : t
+    ));
+
+    const timestamp = new Date().toLocaleTimeString();
+    const isKorean = language === 'ko';
+    const tokenDisplayName = isKorean ? getTokenKoName(target.type) : target.type.toUpperCase();
+    const valueSuffix = target.value ? ` (기습치: ${target.value})` : '';
+
+    setHistory(prev => [
+      ...prev,
+      {
+        time: timestamp,
+        text: isKorean
+          ? `정비통로 도주: [${tokenDisplayName}${valueSuffix}] 토큰이 주머니로 복귀함.`
+          : `TECHNICAL CORRIDOR: ${target.type.toUpperCase()}${valueSuffix} retreated and returned to bag.`,
+        type: 'evolve'
+      }
+    ]);
+    playPneumatic();
+  };
+
+  // Board intruder resolution: Killed / Larva infestation (BOARD -> POOL)
+  const handleBoardKillToPool = (tokenId) => {
+    if (isDrawing) return;
+    const target = tokens.find(t => t.id === tokenId && t.status === 'BOARD');
+    if (!target) return;
+
+    saveStateForUndo(tokens, history);
+
+    setTokens(prev => prev.map(t =>
+      t.id === tokenId ? { ...t, status: 'POOL' } : t
+    ));
+
+    const timestamp = new Date().toLocaleTimeString();
+    const isKorean = language === 'ko';
+    const tokenDisplayName = isKorean ? getTokenKoName(target.type) : target.type.toUpperCase();
+    const valueSuffix = target.value ? ` (기습치: ${target.value})` : '';
+
+    setHistory(prev => [
+      ...prev,
+      {
+        time: timestamp,
+        text: isKorean
+          ? `처치/기생: [${tokenDisplayName}${valueSuffix}] 보드판에서 제거되어 공급처로 반환됨.`
+          : `ELIMINATED/INFESTED: ${target.type.toUpperCase()}${valueSuffix} removed from board and returned to supply.`,
+        type: 'edit'
+      }
+    ]);
+    playClick();
+  };
+
+  // Evolution Rules
+  const handleEvolveLarva = () => {
+    if (!drawnToken) return;
+    const poolAdults = tokens.filter(t => t.type === 'adult' && t.status === 'POOL');
+    const hasRoomForAdult = poolAdults.length > 0;
+
+    saveStateForUndo(tokens, history);
+
+    const randomAdult = hasRoomForAdult
+      ? poolAdults[Math.floor(Math.random() * poolAdults.length)]
+      : null;
+
+    setTokens(prev => prev.map(t => {
+      if (t.id === drawnToken.id) return { ...t, status: 'POOL' }; // Larva removed from bag to supply
+      if (randomAdult && t.id === randomAdult.id) return { ...t, status: 'BAG' };  // Adult goes to bag
+      return t;
+    }));
+
+    const timestamp = new Date().toLocaleTimeString();
+    const isKorean = language === 'ko';
+
+    if (!hasRoomForAdult) {
+      alert(isKorean
+        ? `경고: 공급처에 남은 성체 토큰이 없어 성체를 추가할 수 없습니다. 애벌레 토큰만 주머니에서 공급처로 제거합니다.`
+        : `WARNING: No Adult tokens left in supply. Larva removed to supply without adding an Adult.`
+      );
+    }
+
     setHistory(prev => [
       ...prev,
       { 
         time: timestamp, 
         text: isKorean 
-          ? `진화: 애벌레가 성체로 성장. 애벌레 제거, 성체 토큰(기습치: ${randomAdult.value}) +1.` 
-          : `EVOLVE: Larva token evolved. Removed Larva, added 1 ADULT (${randomAdult.value}) to bag.`, 
+          ? `진화: 애벌레 제거(공급처 반환)${hasRoomForAdult ? `, 성체 토큰(기습치: ${randomAdult.value}) +1 주머니 추가` : ' (성체 공급처 고갈로 추가 생략)'}.` 
+          : `EVOLVE: Larva removed to supply${hasRoomForAdult ? `, added 1 ADULT (${randomAdult.value}) to bag` : ' (no Adult available in supply)'}.`, 
         type: 'evolve' 
       }
     ]);
@@ -576,37 +728,39 @@ export default function App() {
   };
 
   const handleEvolveCreeper = () => {
+    if (!drawnToken) return;
     const poolBreeders = tokens.filter(t => t.type === 'breeder' && t.status === 'POOL');
-    if (poolBreeders.length === 0) {
-      alert(language === 'ko'
-        ? `경고: 완성체 토큰이 모두 소진되어 더 이상 추가할 수 없습니다.`
-        : `WARNING: Breeder token count cannot exceed the component limit.`
-      );
-      setDrawnToken(null);
-      return;
-    }
+    const hasRoomForBreeder = poolBreeders.length > 0;
 
     saveStateForUndo(tokens, history);
-    
-    // Pick random Breeder from pool
-    const randomBreeder = poolBreeders[Math.floor(Math.random() * poolBreeders.length)];
+
+    const randomBreeder = hasRoomForBreeder
+      ? poolBreeders[Math.floor(Math.random() * poolBreeders.length)]
+      : null;
 
     setTokens(prev => prev.map(t => {
-      if (t.id === drawnToken.id) return { ...t, status: 'POOL' }; // Creeper to pool
-      if (t.id === randomBreeder.id) return { ...t, status: 'BAG' }; // Breeder to bag
+      if (t.id === drawnToken.id) return { ...t, status: 'POOL' }; // Creeper removed from bag to supply
+      if (randomBreeder && t.id === randomBreeder.id) return { ...t, status: 'BAG' }; // Breeder to bag
       return t;
     }));
 
     const timestamp = new Date().toLocaleTimeString();
     const isKorean = language === 'ko';
-    
+
+    if (!hasRoomForBreeder) {
+      alert(isKorean
+        ? `경고: 공급처에 남은 완성체 토큰이 없어 완성체를 추가할 수 없습니다. 아성체 토큰만 주머니에서 공급처로 제거합니다.`
+        : `WARNING: No Breeder tokens left in supply. Creeper removed to supply without adding a Breeder.`
+      );
+    }
+
     setHistory(prev => [
       ...prev,
       { 
         time: timestamp, 
         text: isKorean 
-          ? `진화: 아성체가 완성체로 성장. 아성체 제거, 완성체 토큰(기습치: ${randomBreeder.value}) +1.` 
-          : `EVOLVE: Creeper token evolved. Removed Creeper, added 1 BREEDER (${randomBreeder.value}) to bag.`, 
+          ? `진화: 아성체 제거(공급처 반환)${hasRoomForBreeder ? `, 완성체 토큰(기습치: ${randomBreeder.value}) +1 주머니 추가` : ' (완성체 공급처 고갈로 추가 생략)'}.` 
+          : `EVOLVE: Creeper removed to supply${hasRoomForBreeder ? `, added 1 BREEDER (${randomBreeder.value}) to bag` : ' (no Breeder available in supply)'}.`, 
         type: 'evolve' 
       }
     ]);
@@ -682,22 +836,31 @@ export default function App() {
 
   // Adjust quantities manually (+ / -)
   const handleUpdateQuantity = (token, delta) => {
+    if (isDrawing) return;
     const isKorean = language === 'ko';
     
     if (delta > 0) {
       const poolTokens = tokens.filter(t => t.type === token && t.status === 'POOL');
       if (poolTokens.length === 0) {
-        alert(isKorean 
-          ? `경고: [${getTokenKoName(token)}] 토큰은 컴포넌트 제한(최대 ${TOKEN_LIMITS[token]}개)을 초과해 주머니에 추가할 수 없습니다.` 
-          : `WARNING: [${token.toUpperCase()}] token count cannot exceed the physical limit of ${TOKEN_LIMITS[token]} in the bag.`
-        );
+        const onBoardCount = getBoardCount(token);
+        if (onBoardCount > 0) {
+          alert(isKorean
+            ? `경고: 공급처에 남은 [${getTokenKoName(token)}] 토큰이 없습니다. (현재 보드판에 ${onBoardCount}개 출현 중 — 정비통로로 들어갔다면 아래 '보드판 활성 인트루더' 패널에서 주머니 복귀를 눌러주세요.)`
+            : `WARNING: No [${token.toUpperCase()}] tokens left in supply. (${onBoardCount} currently on board — if it entered a Technical Corridor, return it from the Active on Board panel below.)`
+          );
+        } else {
+          alert(isKorean 
+            ? `경고: [${getTokenKoName(token)}] 토큰은 컴포넌트 제한(최대 ${TOKEN_LIMITS[token]}개)을 초과해 주머니에 추가할 수 없습니다.` 
+            : `WARNING: [${token.toUpperCase()}] token count cannot exceed the physical limit of ${TOKEN_LIMITS[token]} in the bag.`
+          );
+        }
         return;
       }
       
       saveStateForUndo(tokens, history);
       
       // Randomly pick a token from pool to maintain value randomness
-      const toAdd = poolTokens[Math.floor(Math.random() * poolTokens.length)];
+      const toAdd = pickRandom(poolTokens);
       setTokens(prev => prev.map(t => 
         t.id === toAdd.id ? { ...t, status: 'BAG' } : t
       ));
@@ -723,7 +886,7 @@ export default function App() {
       saveStateForUndo(tokens, history);
       
       // Randomly pick a token from bag to remove
-      const toRemove = bagTokens[Math.floor(Math.random() * bagTokens.length)];
+      const toRemove = pickRandom(bagTokens);
       setTokens(prev => prev.map(t => 
         t.id === toRemove.id ? { ...t, status: 'POOL' } : t
       ));
@@ -748,6 +911,11 @@ export default function App() {
 
   const handleResetGame = () => {
     if (confirm(t('confirmReset'))) {
+      if (drawTimeoutRef.current) {
+        clearTimeout(drawTimeoutRef.current);
+        drawTimeoutRef.current = null;
+      }
+      setIsDrawing(false);
       setGameState('SETUP');
       setUndoStack([]);
       setHistory([]);
@@ -831,7 +999,7 @@ export default function App() {
               <button 
                 className="btn-hud-tool" 
                 onClick={handleUndo} 
-                disabled={undoStack.length === 0}
+                disabled={undoStack.length === 0 || isDrawing}
                 title="Undo last action"
               >
                 ↩️ {t('undo')} ({undoStack.length})
@@ -977,6 +1145,17 @@ export default function App() {
                             : `⚠️ Token Combat Value: ${drawnToken.value} (Surprise Attack triggers if player hand size < ${drawnToken.value}!)`}
                         </p>
                       )}
+                      {drawMode === 'STANDARD' && drawnToken.type === 'blank' && (
+                        <p style={{ marginTop: '0.4rem', fontWeight: 'bold', color: totalTokens === 0 ? 'var(--color-amber)' : 'var(--color-cyan)' }}>
+                          {totalTokens === 0
+                            ? (language === 'ko'
+                                ? '⚠️ 주머니의 마지막 토큰! 연결된 모든 통로에 소음 마커를 놓고, 성체 토큰 1개를 주머니에 추가한 뒤 공허 토큰을 회수합니다.'
+                                : '⚠️ LAST TOKEN IN BAG! Place Noise markers in all connected corridors, add 1 Adult token to the bag, and return Blank.')
+                            : (language === 'ko'
+                                ? '연결된 모든 통로에 소음 마커를 1개씩 놓고, 공허 토큰을 주머니로 되돌려놓습니다.'
+                                : 'Place 1 Noise marker in each connected corridor and return the Blank token to the bag.')}
+                        </p>
+                      )}
                     </div>
 
                     {/* Development Phase Special Rule Text overlay */}
@@ -1027,14 +1206,25 @@ export default function App() {
                             </>
                           )}
                         </>
+                      ) : drawnToken.type === 'blank' ? (
+                        /* Standard Mode Blank Token - Must always return to bag (+1 Adult if last token) */
+                        totalTokens === 0 ? (
+                          <button className="btn-decision primary" onClick={handleBlankLastEncounter}>
+                            ⚙️ {t('returnBlankLast')}
+                          </button>
+                        ) : (
+                          <button className="btn-decision primary" onClick={handleReturnToBag}>
+                            🔄 {t('returnBlank')}
+                          </button>
+                        )
                       ) : (
-                        /* Standard Mode Options (Encounter) - Always let user choose to Return or Spawn */
+                        /* Standard Mode Options (Encounter) - Intruder token */
                         <>
+                          <button className="btn-decision primary" onClick={handleKeepOut}>
+                            👾 {t('keepOut')}
+                          </button>
                           <button className="btn-decision warning-action" onClick={handleReturnToBag}>
                             🔄 {t('returnToken')}
-                          </button>
-                          <button className="btn-decision" onClick={handleKeepOut}>
-                            👾 {t('keepOut')}
                           </button>
                         </>
                       )}
@@ -1089,7 +1279,9 @@ export default function App() {
                       <div className="token-info">
                         <span className="token-name-label">{type.name[language]}</span>
                         <span className="token-threat-label">
-                          {t('threat')}: {type.threat[language]}
+                          {language === 'ko'
+                            ? `보드 ${getBoardCount(type.id)} · 공급처 ${getPoolCount(type.id)}`
+                            : `BOARD ${getBoardCount(type.id)} · SUPPLY ${getPoolCount(type.id)}`}
                         </span>
                       </div>
 
@@ -1152,6 +1344,73 @@ export default function App() {
             </section>
           </main>
 
+          {/* ACTIVE ON BOARD INTRUDERS PANEL */}
+          <section className="hud-panel board-panel">
+            <div className="panel-header">
+              <h2>👾 {t('boardTitle')}</h2>
+              <div className="panel-sub">
+                {language === 'ko' ? `보드판 출현 중: ${boardTokens.length}개` : `ACTIVE: ${boardTokens.length}`}
+              </div>
+            </div>
+            <p className="board-panel-desc">{t('boardDesc')}</p>
+
+            {boardTokens.length === 0 ? (
+              <div className="board-empty-state">{t('boardEmpty')}</div>
+            ) : (
+              <div className="board-tokens-grid">
+                {boardTokens.map((token) => {
+                  const typeMeta = INTRUDER_TYPES.find(t => t.id === token.type);
+                  return (
+                    <div
+                      key={token.id}
+                      className="board-token-card"
+                      style={{ borderLeft: `3px solid ${typeMeta.color}` }}
+                    >
+                      <div className="board-token-info">
+                        <div
+                          className="inventory-mini-token"
+                          style={{ color: typeMeta.color, boxShadow: `0 0 8px ${typeMeta.glow}` }}
+                        >
+                          <div className="inventory-mini-token-inner">
+                            <TokenIcon id={token.type} />
+                          </div>
+                        </div>
+                        <div className="board-token-meta">
+                          <span className="board-token-name" style={{ color: typeMeta.color }}>
+                            {typeMeta.name[language]}
+                          </span>
+                          {token.value !== null && (
+                            <span className="board-token-value">
+                              {language === 'ko' ? `기습치: ${token.value}` : `SURPRISE: ${token.value}`}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="board-token-actions">
+                        <button
+                          className="btn-board-action retreat"
+                          onClick={() => handleBoardRetreatToBag(token.id)}
+                          disabled={isDrawing}
+                          title={t('boardRetreat')}
+                        >
+                          🕳️ {t('boardRetreat')}
+                        </button>
+                        <button
+                          className="btn-board-action kill"
+                          onClick={() => handleBoardKillToPool(token.id)}
+                          disabled={isDrawing}
+                          title={t('boardKill')}
+                        >
+                          💀 {t('boardKill')}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
           {/* SYSTEM CONSOLE TERMINAL LOGS */}
           <footer className="terminal-panel">
             <div className="terminal-header">
@@ -1209,7 +1468,7 @@ export default function App() {
                   <li><strong style={{ color: 'var(--color-purple)' }}>{language === 'ko' ? '애벌레(Larva):' : 'Larva:'}</strong> {language === 'ko' ? '애벌레를 제거하고 성체 토큰 1개를 주머니에 추가합니다.' : 'Evolve Larva. Remove the Larva token from the bag and add 1 Adult token to the bag.'}</li>
                   <li><strong className="highlight-amber">{language === 'ko' ? '아성체(Creeper):' : 'Creeper:'}</strong> {language === 'ko' ? '아성체를 제거하고 완성체 토큰 1개를 주머니에 추가합니다.' : 'Evolve Creeper. Remove the Creeper token from the bag and add 1 Breeder token to the bag.'}</li>
                   <li><strong className="highlight-red">{language === 'ko' ? '성체(Adult) / 완성체(Breeder):' : 'Adult / Breeder:'}</strong> {language === 'ko' ? '토큰을 주머니로 회수합니다. 전투 중이 아닌 모든 플레이어들은 주사위를 굴려 소음 판정을 수행합니다.' : 'Return the token to the bag. All players who are not in Combat must immediately perform a Noise Roll.'}</li>
-                  <li><strong className="highlight-green">{language === 'ko' ? '여왕(Queen):' : 'Queen:'}</strong> {language === 'ko' ? '전투원 중 누구라도 둥지(Nest) 방에 있다면 여왕 조우를 시작합니다. 둥지에 아무도 없거나 이미 여왕이 밖으로 나와 있다면 알 1개를 추가하고 여왕은 주머니로 회수합니다.' : 'Return the Queen to the bag. If any character is inside the Nest room, spawn the Queen. Otherwise, add 1 Egg token to the board.'}</li>
+                  <li><strong className="highlight-green">{language === 'ko' ? '여왕(Queen):' : 'Queen:'}</strong> {language === 'ko' ? '캐릭터 중 누구라도 둥지(Nest) 방에 있다면 여왕을 둥지에 소환하고 조우를 해결합니다(여왕 토큰은 보드판으로 이동). 둥지에 아무도 없다면 알 1개를 추가하고 여왕은 주머니로 회수합니다.' : 'If any character is inside the Nest room, spawn the Queen in the Nest and resolve an Encounter (keep Queen token on board). Otherwise, add 1 Egg token to the board and return the Queen to the bag.'}</li>
                 </ul>
               </section>
 
@@ -1224,7 +1483,25 @@ export default function App() {
               </section>
 
               <section>
-                <h4>{language === 'ko' ? '4. 컴포넌트 공급처 제한 및 기습치 구성' : '4. Component Supply Limits & Attack Values'}</h4>
+                <h4>{language === 'ko' ? '4. 보드판 인트루더 복귀 및 제거 규칙' : '4. Board Intruder Retreat & Death Rules'}</h4>
+                <ul>
+                  <li>
+                    <strong className="highlight-cyan">{language === 'ko' ? '정비통로 도주 (주머니 복귀):' : 'Technical Corridors (Return to Bag):'}</strong>{' '}
+                    {language === 'ko'
+                      ? '보드판의 인트루더가 이동 중 정비통로 입구로 들어가면 피규어와 부상 마커를 제거하고, 해당 인트루더의 토큰을 다시 주머니에 넣습니다.'
+                      : 'When an Intruder moves into a Technical Corridor entrance, remove its miniature and injury markers, and return its token back into the Intruder bag.'}
+                  </li>
+                  <li>
+                    <strong className="highlight-red">{language === 'ko' ? '처치 / 애벌레 기생 (공급처 반환):' : 'Killed / Larva Infestation (Return to Supply):'}</strong>{' '}
+                    {language === 'ko'
+                      ? '보드판에서 인트루더가 처치되거나 애벌레가 캐릭터 몸속에 침투하면, 그 토큰은 주머니가 아닌 공급처(Pool)로 되돌려놓습니다.'
+                      : 'When an Intruder is killed or a Larva infests a character, return its token to the general supply pool (not directly into the bag).'}
+                  </li>
+                </ul>
+              </section>
+
+              <section>
+                <h4>{language === 'ko' ? '5. 컴포넌트 공급처 제한 및 기습치 구성' : '5. Component Supply Limits & Attack Values'}</h4>
                 <p>
                   {language === 'ko' 
                     ? '네메시스는 물리 토큰 구성품 개수로 주머니 및 공급처 총량이 제한됩니다. 각 토큰 뒷면에는 조우 시 사용되는 기습공격 수치(1~4)가 인쇄되어 있습니다.' 
